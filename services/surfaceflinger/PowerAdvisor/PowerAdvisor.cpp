@@ -18,8 +18,12 @@
 
 #define ATRACE_TAG ATRACE_TAG_GRAPHICS
 
+#include <dlfcn.h>
 #include <unistd.h>
 #include <cinttypes>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -54,6 +58,70 @@ using FlagQueue = android::AidlMessageQueue<int8_t, SynchronizedReadWrite>;
 PowerAdvisor::~PowerAdvisor() = default;
 
 namespace {
+
+// Early wakeup for the frame after the screen has been still, through the Qualcomm perf HAL: on
+// stock the QTI SurfaceFlinger extension sends it from its NotifyDisplayUpdateImminent, which this
+// build does not have, and the QTI power HAL does not support DISPLAY_UPDATE_IMMINENT, so nothing
+// woke the GPU (out of its idle power collapse) or the display pipeline ahead of that frame. The
+// perfboostsconfig entry for the hint holds the GPU touch wakeup and the display early wakeup for
+// its own timeout. The hint is a binder call and, on the first use, a dlopen, so a worker thread
+// sends it; it outlives PowerAdvisor on purpose (never destroyed, the process ends with it).
+class PerfEarlyWakeup {
+public:
+    static PerfEarlyWakeup& get() {
+        static PerfEarlyWakeup* instance = new PerfEarlyWakeup();
+        return *instance;
+    }
+
+    void request() {
+        const nsecs_t now = systemTime();
+        if (now - mLastRequest.load() < kMinInterval) {
+            return;
+        }
+        mLastRequest = now;
+        {
+            std::lock_guard lock(mMutex);
+            mPending = true;
+        }
+        mCondition.notify_one();
+    }
+
+private:
+    // VENDOR_HINT_PICARD_GPU_DISP_EARLY_WAKEUP in perfboostsconfig.xml (GPU and display)
+    static constexpr int kHint = 0x00001098;
+    // perfd keeps an identical active hint once, so sending more often only adds binder calls
+    static constexpr nsecs_t kMinInterval = ms2ns(1000);
+    using PerfHintFn = int (*)(int hint, const char* pkg, int duration, int type);
+
+    PerfEarlyWakeup() {
+        std::thread([this] { loop(); }).detach();
+    }
+
+    void loop() {
+        pthread_setname_np(pthread_self(), "PerfEarlyWakeup");
+        void* lib = dlopen("libqti-perfd-client_system.so", RTLD_NOW | RTLD_LOCAL);
+        auto perfHint = lib ? reinterpret_cast<PerfHintFn>(dlsym(lib, "perf_hint")) : nullptr;
+        if (!perfHint) {
+            ALOGI("No QTI perf client (%s), no early wakeup hints", dlerror());
+            return;
+        }
+        while (true) {
+            std::unique_lock lock(mMutex);
+            mCondition.wait(lock, [this] { return mPending; });
+            mPending = false;
+            lock.unlock();
+            SFTRACE_NAME("PerfEarlyWakeup");
+            // A duration of -1 takes the timeout of the hint's perfboostsconfig entry
+            perfHint(kHint, nullptr, -1, 0);
+        }
+    }
+
+    std::atomic<nsecs_t> mLastRequest = 0;
+    std::mutex mMutex;
+    std::condition_variable mCondition;
+    bool mPending = false;
+};
+
 void traceExpensiveRendering(bool enabled) {
     if (enabled) {
         SFTRACE_ASYNC_BEGIN("ExpensiveRendering", 0);
@@ -154,6 +222,7 @@ void PowerAdvisor::notifyDisplayUpdateImminentAndCpuReset() {
     if (mSendUpdateImminent.exchange(false)) {
         ALOGV("AIDL notifyDisplayUpdateImminentAndCpuReset");
         sendHintSessionHint(hal::SessionHint::CPU_LOAD_RESET);
+        PerfEarlyWakeup::get().request();
 
         if (!mHasDisplayUpdateImminent) {
             ALOGV("Skipped sending DISPLAY_UPDATE_IMMINENT because HAL doesn't support it");
