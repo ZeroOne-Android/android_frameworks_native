@@ -159,6 +159,7 @@
 #include "LayerProtoHelper.h"
 #include "MutexUtils.h"
 #include "PowerAdvisor/PowerAdvisor.h"
+#include "PowerAdvisor/QtiPerfHints.h"
 #include "PowerAdvisor/Workload.h"
 #include "RegionSamplingThread.h"
 #include "RenderResourceCache.h"
@@ -3566,6 +3567,8 @@ CompositeResultsPerDisplay SurfaceFlinger::composite(
 
     const auto coverage = multiDisplayUnion(mCompositionCoverage);
     const bool hasGpuComposited = coverage.test(CompositionCoverage::Gpu);
+    // A GPU floor while frames keep being composed on the GPU, for any app (QtiPerfHints.h)
+    adpf::qti::onComposition(hasGpuComposited);
 
     clientCompositionRecord.hadClientComposition = hasGpuComposited;
     clientCompositionRecord.reused = coverage.test(CompositionCoverage::GpuReuse);
